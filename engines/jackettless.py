@@ -1,4 +1,4 @@
-# VERSION: 1.10
+# VERSION: 1.11
 # AUTHORS: gusperroni (https://github.com/gusperroni/jackettless)
 
 # LICENSING INFORMATION
@@ -77,6 +77,10 @@ if not _DEFAULT_UA:
     _DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0'
 
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# The Jackett commit whose Cardigann engine (and public tracker list) this port follows.
+# tools/upstream_check.py lists what changed in Jackett's core since then.
+JACKETT_CORE_REF = 'babda911ddce19913df35e9bad2b160a2de6cf0d'
 CONFIG_FILE = os.path.join(PLUGIN_DIR, 'jackettless.json')
 DATA_DIR = os.path.join(PLUGIN_DIR, 'jackettless_data')
 
@@ -2463,10 +2467,19 @@ QBT_CATEGORIES = {
     'pictures': frozenset((6060,)) | _cat_range(8000),
 }
 
+# Trackers added to magnets built from an infohash: the same list, in the same order, as Jackett's
+# src/Jackett.Common/Utils/MagnetUtil.cs (tools/upstream_check.py compares them).
 PUBLIC_TRACKERS = [
-    'udp://tracker.opentrackr.org:1337/announce', 'udp://open.demonii.com:1337/announce',
-    'udp://open.stealth.si:80/announce', 'udp://tracker.torrent.eu.org:451/announce',
-    'udp://tracker.theoks.net:6969/announce', 'udp://tracker.qu.ax:6969/announce',
+    'udp://tracker.opentrackr.org:1337/announce',
+    'udp://open.demonii.com:1337/announce',
+    'udp://open.stealth.si:80/announce',
+    'udp://tracker.torrent.eu.org:451/announce',
+    'udp://vito-tracker.space:6969/announce',
+    'udp://vito-tracker.duckdns.org:6969/announce',
+    'udp://tracker.theoks.net:6969/announce',
+    'udp://tracker.srv00.com:6969/announce',
+    'udp://tracker.qu.ax:6969/announce',
+    'udp://tracker.corpscorp.online:80/announce',
 ]
 
 
@@ -3589,7 +3602,9 @@ class CardigannIndexer:
             rel.description = (rel.description or '') + value if 'append' in mods else value
             value = rel.description
         elif name in ('category', 'categorydesc'):
-            cats = self.tracker_to_torznab(value) if name == 'category' else self.trackerdesc_to_torznab(value)
+            # several categories may come separated by commas (Jackett c3f9bad, "multiple categories support")
+            lookup = self.tracker_to_torznab if name == 'category' else self.trackerdesc_to_torznab
+            cats = list(dict.fromkeys(tid for part in (value or '').split(',') if part for tid in lookup(part)))
             if cats:
                 if rel.category is None or 'noappend' in mods:
                     rel.category = list(dict.fromkeys(cats))
