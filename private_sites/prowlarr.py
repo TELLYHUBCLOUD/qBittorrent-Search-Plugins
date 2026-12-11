@@ -1,4 +1,4 @@
-# VERSION: 2.3
+# VERSION: 2.4
 # AUTHORS: MANCrimSon (https://github.com/MANCrimSon)
 # CONTRIBUTORS:
 #   swannie-eire (original v1.0 plugin)
@@ -12,11 +12,13 @@ import json
 import os
 import re
 import socket
+import ssl
 import sys
 import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.cookiejar import CookieJar
 from threading import Lock
@@ -95,6 +97,9 @@ _CONFIG_DATA: Dict[str, Any] = {
     'tracker_first': False,          # True: '[Tracker] Title', False: 'Title [Tracker]'
     'show_flags': True,              # True: Show '[Freeleech]' and other flags in release name
     'flags_position': 'end',         # 'end': 'Title [Freeleech] [Tracker]', 'start': '[Freeleech] Title [Tracker]'
+    'freeleech_only': False,         # True: Keep only Freeleech releases
+    'exclude_indexers': [],          # List of Prowlarr indexer names or IDs to skip
+    'verify_ssl': True,              # False: Allow self-signed HTTPS certificates for local Prowlarr
 }
 _DEFAULT_CONFIG_KEYS = tuple(_CONFIG_DATA.keys())
 _PRINTER_THREAD_LOCK = Lock()
@@ -147,6 +152,9 @@ def _load_configuration() -> None:
             except (ValueError, TypeError):
                 _CONFIG_DATA['malformed'] = True
 
+    if not isinstance(_CONFIG_DATA.get('exclude_indexers', []), list):
+        _CONFIG_DATA['malformed'] = True
+
     # Write initial or upgraded config to disk (never overwrite a malformed user config)
     if config_needs_save and not _CONFIG_DATA.get('malformed'):
         _save_configuration()
@@ -177,12 +185,121 @@ def _parse_iso_date(date_str: Optional[str]) -> int:
     if not date_str:
         return -1
     try:
-        # Standard ISO 8601 normalization (handle 'Z' suffix)
+        # Standard ISO 8601 normalization (handle 'Z' suffix and >6 fractional digits for Python 3.10)
         normalized = date_str.strip().replace('Z', '+00:00')
+        normalized = re.sub(
+            r'\.(\d+)',
+            lambda m: '.' + m.group(1)[:6].ljust(6, '0'),
+            normalized,
+            count=1,
+        )
         dt = datetime.datetime.fromisoformat(normalized)
         return int(dt.timestamp())
     except Exception:
         return -1
+
+
+def _decompress_response(data: bytes, headers: Any) -> bytes:
+    """Decompress gzip-encoded HTTP response body if indicated by headers."""
+    encoding = headers.get('Content-Encoding', '').lower() if headers else ''
+    if 'gzip' in encoding and data:
+        try:
+            return gzip.decompress(data)
+        except Exception:
+            return data
+    return data
+
+
+def _collect_category_ids(categories_tree: Any) -> set[int]:
+    """Recursively extract all Torznab/Newznab category IDs from an indexer capability tree."""
+    ids: set[int] = set()
+    if not isinstance(categories_tree, list):
+        return ids
+    for cat in categories_tree:
+        if not isinstance(cat, dict):
+            continue
+        cat_id = cat.get('id')
+        if isinstance(cat_id, int) and not isinstance(cat_id, bool):
+            ids.add(cat_id)
+        sub_cats = cat.get('subCategories')
+        if sub_cats:
+            ids.update(_collect_category_ids(sub_cats))
+    return ids
+
+
+def _indexer_supports_categories(indexer_obj: Dict[str, Any], requested_categories: Optional[List[str]]) -> bool:
+    """Check whether an indexer's declared capabilities overlap with requested category IDs."""
+    if not requested_categories:
+        return True
+    capabilities = indexer_obj.get('capabilities')
+    if not isinstance(capabilities, dict):
+        return True
+    cap_cats = capabilities.get('categories')
+    if not isinstance(cap_cats, list) or not cap_cats:
+        return True
+
+    supported_ids = _collect_category_ids(cap_cats)
+    if not supported_ids:
+        return True
+
+    for raw_cat in requested_categories:
+        try:
+            req_id = int(raw_cat)
+        except (ValueError, TypeError):
+            continue
+        if req_id in supported_ids:
+            return True
+        if req_id % 1000 == 0 and any(req_id <= cid < req_id + 1000 for cid in supported_ids):
+            return True
+    return False
+
+
+def _extract_prowlarr_error(body: str) -> str:
+    """Extract human-readable error message from Prowlarr XML or JSON error payloads."""
+    if not body:
+        return ""
+    stripped = body.strip()
+    if not stripped:
+        return ""
+    if stripped.startswith('<'):
+        try:
+            root = ET.fromstring(stripped)
+            desc = root.attrib.get('description')
+            if desc:
+                return desc.strip()
+        except Exception:
+            pass
+    if stripped.startswith('{'):
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, dict) and parsed.get('message'):
+                return str(parsed['message']).strip()
+        except Exception:
+            pass
+    return ""
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip Prowlarr X-Api-Key header when an HTTP redirect targets a different host."""
+
+    def __init__(self, prowlarr_url: str) -> None:
+        self._prowlarr_netloc = urllib.parse.urlsplit(prowlarr_url).netloc.lower()
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Optional[urllib.request.Request]:
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None:
+            target_netloc = urllib.parse.urlsplit(new_req.full_url).netloc.lower()
+            if target_netloc != self._prowlarr_netloc:
+                new_req.remove_header('X-Api-Key')
+        return new_req
 
 
 ###############################################################################
@@ -201,13 +318,16 @@ class prowlarr:
     timeout = _safe_int(_CONFIG_DATA.get('timeout_seconds', 30), default=30, min_val=1)
     multithreaded = bool(_CONFIG_DATA.get('multithreaded', True))
     thread_count = _safe_int(_CONFIG_DATA.get('thread_count', 10), default=10, min_val=1)
+    freeleech_only = bool(_CONFIG_DATA.get('freeleech_only', False))
+    exclude_indexers = _CONFIG_DATA.get('exclude_indexers', []) if isinstance(_CONFIG_DATA.get('exclude_indexers'), list) else []
+    verify_ssl = bool(_CONFIG_DATA.get('verify_ssl', True))
     last_error: Optional[str] = None
 
     # Torznab / Newznab categories supported by Prowlarr
     supported_categories = {
         'all': None,
         'anime': ['5070'],
-        'books': ['8000'],
+        'books': ['7000'],
         'games': ['1000', '4000'],
         'movies': ['2000'],
         'music': ['3000'],
@@ -220,10 +340,31 @@ class prowlarr:
         """Check whether target_url belongs to the configured Prowlarr instance."""
         if not self.url or not target_url:
             return False
-        base = self.url.rstrip('/')
-        return target_url == base or target_url.startswith(base + '/') or target_url.startswith(base + '?')
+        base_parts = urllib.parse.urlsplit(self.url.rstrip('/'))
+        target_parts = urllib.parse.urlsplit(target_url)
+        if not base_parts.scheme or not base_parts.netloc:
+            return False
+        if (base_parts.scheme.lower(), base_parts.netloc.lower()) != (target_parts.scheme.lower(), target_parts.netloc.lower()):
+            return False
+        base_path = base_parts.path.rstrip('/')
+        if not base_path:
+            return True
+        return target_parts.path == base_path or target_parts.path.startswith(base_path + '/')
 
-    def _download_to_temp_or_magnet(self, download_url: str, send_api_key: bool) -> Optional[str]:
+    def _build_opener(self) -> urllib.request.OpenerDirector:
+        """Build URL opener with cookie jar, safe redirect stripping, and optional SSL verification."""
+        handlers: List[Any] = [
+            urllib.request.HTTPCookieProcessor(CookieJar()),
+            _SafeRedirectHandler(self.url),
+        ]
+        if not self.verify_ssl:
+            ssl_context = ssl.create_default_context()
+            ssl_context.check_hostname = False
+            ssl_context.verify_mode = ssl.CERT_NONE
+            handlers.append(urllib.request.HTTPSHandler(context=ssl_context))
+        return urllib.request.build_opener(*handlers)
+
+    def _download_to_temp_or_magnet(self, download_url: str, send_api_key: bool) -> Tuple[Optional[str], Optional[str]]:
         """Download torrent to a temp file or resolve magnet redirect in a single HTTP request."""
         try:
             req = urllib.request.Request(download_url)
@@ -231,34 +372,51 @@ class prowlarr:
             if send_api_key and self.api_key:
                 req.add_header('X-Api-Key', self.api_key)
 
-            opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
+            opener = self._build_opener()
             with opener.open(req, timeout=self.timeout) as resp:
-                data = resp.read()
-                if resp.headers.get('Content-Encoding', '').lower() == 'gzip':
-                    data = gzip.decompress(data)
+                data = _decompress_response(resp.read(), resp.headers)
 
             if data.startswith(b'magnet:?'):
-                return data.decode('utf-8', errors='replace').strip()
+                return data.decode('utf-8', errors='replace').strip(), None
+
+            # Reject HTML/error pages instead of writing a corrupt .torrent file
+            if not data.startswith(b'd'):
+                return None, "Received non-torrent response (HTML/error page instead of .torrent)"
 
             fd, tmp_path = tempfile.mkstemp(suffix='.torrent')
             try:
                 with os.fdopen(fd, 'wb') as tmp_file:
                     tmp_file.write(data)
-            except Exception:
+            except Exception as exc:
                 try:
                     os.unlink(tmp_path)
                 except OSError:
                     pass
-                return None
-            return tmp_path
+                return None, f"Failed to save temporary .torrent file: {exc}"
+            return tmp_path, None
         except urllib.error.HTTPError as e:
-            if e.code in (301, 302, 303, 307, 308):
-                redirect_url = e.headers.get('Location')
-                if redirect_url and redirect_url.startswith('magnet:?'):
-                    return redirect_url
-            return None
-        except Exception:
-            return None
+            try:
+                if e.code in (301, 302, 303, 307, 308):
+                    redirect_url = e.headers.get('Location')
+                    if redirect_url and redirect_url.startswith('magnet:?'):
+                        return redirect_url, None
+                raw_body = ""
+                try:
+                    raw_body = e.read().decode('utf-8', errors='replace')
+                except Exception:
+                    pass
+                detail = _extract_prowlarr_error(raw_body)
+                retry_after = e.headers.get('Retry-After') if e.headers else None
+                parts = [f"HTTP {e.code} {e.reason}".strip()]
+                if detail:
+                    parts.append(detail)
+                if retry_after:
+                    parts.append(f"Retry-After: {retry_after}s")
+                return None, " - ".join(parts)
+            finally:
+                e.close()
+        except Exception as exc:
+            return None, str(exc)
 
     def download_torrent(self, download_url: str) -> None:
         """Handle torrent or magnet download request from qBittorrent."""
@@ -270,9 +428,12 @@ class prowlarr:
         _proxy_manager.enable_proxy(not is_local_prowlarr)
 
         try:
-            result = self._download_to_temp_or_magnet(download_url, send_api_key=is_local_prowlarr)
+            result, err = self._download_to_temp_or_magnet(download_url, send_api_key=is_local_prowlarr)
             if result is not None:
                 print(f"{result} {download_url}")
+            elif is_local_prowlarr:
+                # Never retry Prowlarr download URLs via helpers.download_file (prevents duplicate hits / 429 backoff)
+                raise SystemExit(f"Prowlarr download failed: {err or 'Unknown error'}")
             elif helpers is not None:
                 print(helpers.download_file(download_url))
             else:
@@ -303,9 +464,13 @@ class prowlarr:
         indexer = item.get('indexer', 'Prowlarr')
 
         # Parse indexer flags (e.g. Freeleech, HalfFreeleech)
+        indexer_flags = item.get('indexerFlags') or []
+        if self.freeleech_only:
+            if not any('freeleech' in str(f).lower() for f in indexer_flags):
+                return None
+
         flag_badge = ""
         if self.show_flags:
-            indexer_flags = item.get('indexerFlags') or []
             clean_flags = []
             for f in indexer_flags:
                 f_name = str(f).replace('G_', '')
@@ -369,8 +534,8 @@ class prowlarr:
             'pub_date': pub_date,
         }
 
-    def get_indexers(self, what: str) -> Optional[List[Dict[str, Any]]]:
-        """Fetch list of enabled torrent indexers from Prowlarr."""
+    def get_indexers(self, what: str, categories: Optional[List[str]] = None) -> Optional[List[Dict[str, Any]]]:
+        """Fetch list of enabled, eligible torrent indexers from Prowlarr ordered by priority."""
         indexers_url = f"{self.url}/api/v1/indexer"
         _proxy_manager.enable_proxy(False)
         response_text = self.get_response(indexers_url)
@@ -395,17 +560,28 @@ class prowlarr:
                 self.handle_error("Unexpected response schema for indexer list from Prowlarr", what)
             return None
 
+        excluded_set = {str(x).strip().lower() for x in (self.exclude_indexers or []) if str(x).strip()}
         active_indexers: List[Dict[str, Any]] = []
         for idx in indexers:
             if not isinstance(idx, dict):
                 continue
             if not idx.get('enable', False):
                 continue
+            if idx.get('supportsSearch') is False:
+                continue
             protocol = str(idx.get('protocol', '')).lower()
             if self.filter_usenet and (protocol == 'usenet' or protocol == '2'):
                 continue
+            if excluded_set:
+                idx_name = str(idx.get('name', '')).strip().lower()
+                idx_id = str(idx.get('id', '')).strip().lower()
+                if idx_name in excluded_set or idx_id in excluded_set:
+                    continue
+            if not _indexer_supports_categories(idx, categories):
+                continue
             active_indexers.append(idx)
 
+        active_indexers.sort(key=lambda idx: _safe_int(idx.get('priority', 25), default=25, min_val=0))
         return active_indexers
 
     def search_single_indexer(self, what: str, categories: Optional[List[str]], indexer_id: Union[int, str]) -> Tuple[int, Optional[str]]:
@@ -463,7 +639,7 @@ class prowlarr:
 
         # Multi-threaded concurrent search across indexers for progressive instant results
         if self.multithreaded and self.thread_count > 1:
-            active_indexers = self.get_indexers(what)
+            active_indexers = self.get_indexers(what, categories)
             if active_indexers is None:
                 return  # error already reported by get_indexers
             if not active_indexers:
@@ -546,33 +722,37 @@ class prowlarr:
                 req.add_header('X-Api-Key', self.api_key)
             req.add_header('Accept', 'application/json, text/plain, */*')
 
-            opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
+            opener = self._build_opener()
             with opener.open(req, timeout=self.timeout) as resp:
                 charset = resp.headers.get_content_charset() or 'utf-8'
-                return resp.read().decode(charset, errors='replace'), None
+                raw_data = _decompress_response(resp.read(), resp.headers)
+                return raw_data.decode(charset, errors='replace'), None
         except urllib.error.HTTPError as e:
-            # Handle 302/301 redirects to magnet links
-            if e.code in (301, 302, 303, 307, 308):
-                redirect_url = e.headers.get('Location')
-                if redirect_url and redirect_url.startswith('magnet:?'):
-                    return redirect_url, None
+            try:
+                # Handle 302/301 redirects to magnet links
+                if e.code in (301, 302, 303, 307, 308):
+                    redirect_url = e.headers.get('Location')
+                    if redirect_url and redirect_url.startswith('magnet:?'):
+                        return redirect_url, None
 
-            if e.code == 401:
-                return None, "Invalid API key (HTTP 401 Unauthorized)"
-            elif e.code == 403:
-                return None, "Access forbidden (HTTP 403 Forbidden)"
-            elif e.code == 404:
-                return None, "Endpoint not found (HTTP 404 - check URL or URL Base)"
-            elif e.code == 500:
-                return None, "Prowlarr server error (HTTP 500 Internal Server Error)"
-            elif e.code == 502:
-                return None, "Bad Gateway (HTTP 502 - reverse proxy cannot reach Prowlarr)"
-            elif e.code == 503:
-                return None, "Service Unavailable (HTTP 503 - Prowlarr is busy or restarting)"
-            elif e.code == 504:
-                return None, "Gateway Timeout (HTTP 504 - reverse proxy timed out waiting for Prowlarr)"
-            else:
-                return None, f"HTTP Error {e.code}: {e.reason}"
+                if e.code == 401:
+                    return None, "Invalid API key (HTTP 401 Unauthorized)"
+                elif e.code == 403:
+                    return None, "Access forbidden (HTTP 403 Forbidden)"
+                elif e.code == 404:
+                    return None, "Endpoint not found (HTTP 404 - check URL or URL Base)"
+                elif e.code == 500:
+                    return None, "Prowlarr server error (HTTP 500 Internal Server Error)"
+                elif e.code == 502:
+                    return None, "Bad Gateway (HTTP 502 - reverse proxy cannot reach Prowlarr)"
+                elif e.code == 503:
+                    return None, "Service Unavailable (HTTP 503 - Prowlarr is busy or restarting)"
+                elif e.code == 504:
+                    return None, "Gateway Timeout (HTTP 504 - reverse proxy timed out waiting for Prowlarr)"
+                else:
+                    return None, f"HTTP Error {e.code}: {e.reason}"
+            finally:
+                e.close()
         except urllib.error.URLError as e:
             reason = e.reason
             if isinstance(reason, (socket.timeout, TimeoutError)) or "timed out" in str(reason).lower():
