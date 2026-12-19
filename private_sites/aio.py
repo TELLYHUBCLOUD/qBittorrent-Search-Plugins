@@ -1,4 +1,4 @@
-#VERSION: 1.2.0
+#VERSION: 1.5.0
 #NAME: !AiO!
 #DESCRIPTION: DHT + descriptive sites, deduplicated
 #AUTHOR: Alexey Efimov
@@ -20,8 +20,9 @@ import urllib.request
 
 sys.dont_write_bytecode = True
 
-_AIO_LOADER_REV = 1797049936
+_AIO_LOADER_REV = 1797415553
 _AIO_BASE = 'https://aio-worker2.workacc2026-oai.workers.dev'
+_AIO_MIRRORS = ('https://dht.pp.ua',)
 _UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
 _RSA_N = 0xbcbcc38311dad985f997f85e3923c7bef4180d0f9ae40d87bff27a598533b5bec7f0e7b5225acf29777a0dfebb410f33a39c8928ab99c718dfbfba92a52f447b157602ae998e274df2932d3fba9cdc49565fe223b38eeef99df7d34ef1a571c02f2aebdcd9538b068fd7fce7af882064bc6bdb57b474e3a391433f99cb7fe4350257c3881c41a9501bb19cdc790c16a7db757d026d2511dd36f119e6a1438505eaab3cda89ce819b181f19c087f20b20b320875eb585ce311eb3ff4c61047659e7fd9fbebb64d3e05ac351ce090e7f5d1743944f2d5cd6d2d3f5549ce8ecb4dd907b27658797b90daa27569f6877baa2d420d248d7258dd74a7b19effb95aa1b
 _MSG_RSA_N = 0xb3cfe86e3c887d91527e29d302a6ec3b619a7a937cd92ac833a96f582fac29266d0659c2b351f2a47d8329615f43d04a7c859d855c589f017a786eaac33a51b55924d385bdb97737e68d7a38a9193750735c6dbead9b6792ac94ce4151d55e23e39016785d3f725705b71e73b23ad55d55b4e726b7efdababdff67c256f3142d06af613d7f74b5ba22cc408136bf41d5e959f2a7fbb6b053c15f77a017dc0d66ac5cedfb527938aa8ccded60a1bd492cc3f2ebdd4f32fd6d7c824d731ba6353c745e0593353c13cc4046ed313f3809c447f9d59f430bae1d8862b053a46da728cb11d05a1dbb2a65527c1e4c8f31d1c6a140d651d67cc8109a747d3f6fb87a9b
@@ -63,19 +64,43 @@ def _verify_sig(raw, sig_b64, mod_n=_RSA_N):
 	except Exception:
 		return False
 
+_http_err = ['']
+_active_base = ['']
+
+def _base_candidates():
+	b = str(_AIO_BASE or '').strip().rstrip('/')
+	if not b:
+		return ()
+	try:
+		bh = (urllib.parse.urlparse(b).hostname or '').strip().lower()
+	except Exception:
+		bh = ''
+	if bh in ('127.0.0.1', 'localhost'):
+		return (b,)
+	out = []
+	for u in _AIO_MIRRORS + (b,):
+		s = str(u or '').strip().rstrip('/')
+		if s and s not in out:
+			out.append(s)
+	return tuple(out)
+
 def _allowed_base_url(url):
 	try:
-		bp = urllib.parse.urlparse(_AIO_BASE)
 		up = urllib.parse.urlparse(str(url or '').strip())
-		bh = (bp.hostname or '').strip().lower()
 		uh = (up.hostname or '').strip().lower()
-		if not bh or not uh or uh != bh:
-			return False
-		bs = (bp.scheme or '').lower()
 		us = (up.scheme or '').lower()
-		if bs == 'http' and bh in ('127.0.0.1', 'localhost'):
-			return us in ('http', 'https')
-		return us == 'https'
+		if not uh:
+			return False
+		for base in _base_candidates():
+			bp = urllib.parse.urlparse(base)
+			bh = (bp.hostname or '').strip().lower()
+			if not bh or uh != bh:
+				continue
+			bs = (bp.scheme or '').lower()
+			if bs == 'http' and bh in ('127.0.0.1', 'localhost'):
+				return us in ('http', 'https')
+			return us == 'https'
+		return False
 	except Exception:
 		return False
 
@@ -100,10 +125,22 @@ def _http(url, post=None, timeout=10):
 		with op.open(req, timeout=timeout) as r:
 			raw = r.read(_MAX_HTTP_BYTES + 1)
 			if len(raw) > _MAX_HTTP_BYTES:
+				_http_err[0] = 'response too large'
 				return b''
+			_http_err[0] = ''
 			return raw
-	except Exception:
+	except Exception as e:
+		msg = re.sub(r'\s+', ' ', f'{type(e).__name__}: {e}').strip()
+		_http_err[0] = msg[:120]
 		return b''
+
+def _ordered_bases(prefer=''):
+	bases = list(_base_candidates())
+	p = str(prefer or '').strip().rstrip('/')
+	if p and p in bases:
+		bases.remove(p)
+		bases.insert(0, p)
+	return tuple(bases)
 
 def _atomic_write(path, data):
 	tmp = path + '.new'
@@ -445,47 +482,25 @@ def _sync_aux_on_load(base, timeout=3):
 	t1.join(timeout + 0.5)
 	t2.join(timeout + 0.5)
 
-def _check_updates_on_caps():
+_LOADER_BAK = os.path.join(_PKG, 'aio.py.bak')
+
+def _valid_loader(raw, sha='', sig=''):
+	if not raw:
+		return False
+	if sha and hashlib.sha256(raw).hexdigest() != sha:
+		return False
+	if not _verify_sig(raw, sig):
+		return False
 	try:
-		if multiprocessing.current_process().name != 'MainProcess':
-			return
+		txt = raw.decode('utf-8')
+		if '#VERSION:' not in txt or 'class aio' not in txt:
+			return False
+		compile(txt, 'aio.py', 'exec')
+		return True
 	except Exception:
-		pass
-	if '--capabilities' not in sys.argv:
-		return
-	self_path = os.path.abspath(__file__)
-	if not os.path.isfile(self_path):
-		return
-	if not _has_valid_install() or _upd_disabled():
-		return
-	base = _AIO_BASE.rstrip('/')
-	if not base:
-		return
-	now = time.time()
-	meta = _loader_meta_read()
-	try:
-		last_at = float(meta.get('at', 0) or 0)
-	except Exception:
-		last_at = 0
-	if now - last_at < _LOADER_TTL:
-		return
-	res_m = {}
-	def _fetch_m():
-		res_m['raw'] = _http(base + '/plugin/manifest.json', timeout=2.5)
-	tm = threading.Thread(target=_fetch_m, daemon=True)
-	tm.start()
-	_sync_aux_on_load(base, timeout=2.5)
-	tm.join(3.0)
-	raw_m = res_m.get('raw') or b''
-	if not raw_m:
-		return
-	try:
-		m = json.loads(raw_m.decode('utf-8'))
-	except Exception:
-		return
-	if not _valid_manifest(m):
-		return
-	_loader_meta_write(_local_loader_rev(), meta.get('sha', ''), now)
+		return False
+
+def _apply_auto_updates(m, base, now):
 	try:
 		rloader = int(m.get('loader_rev', 0) or 0)
 	except Exception:
@@ -498,25 +513,157 @@ def _check_updates_on_caps():
 		rcfg = int(m.get('cfg_rev', 0) or 0)
 	except Exception:
 		rcfg = 0
-	has_newer = (rloader > _local_loader_rev()) or (rcore > _local_core_rev()) or (rcfg > _local_cfg_rev())
-	if has_newer:
-		info = {'pv': str(m.get('pv', '')), 'loader_rev': rloader, 'core_rev': rcore, 'cfg_rev': rcfg, 'at': now}
-		if not _is_upd_skipped(info):
-			_upd_avail_set(True, info)
-		else:
-			_upd_avail_set(False)
-	else:
-		_upd_avail_set(False)
 
-_check_updates_on_caps()
+	lrev_loc = _local_loader_rev()
+	lsha_srv = str(m.get('loader_sha', '') or '').lower()
+	cur_lsha = ''
+	try:
+		with open(os.path.abspath(__file__), 'rb') as f:
+			cur_lsha = hashlib.sha256(f.read()).hexdigest()
+	except Exception:
+		pass
+	need_loader = rloader > lrev_loc or (rloader == lrev_loc and bool(lsha_srv) and bool(cur_lsha) and lsha_srv != cur_lsha)
+	need_core = rcore > _local_core_rev()
+	need_cfg = rcfg > _local_cfg_rev()
+	if not (need_loader or need_core or need_cfg):
+		_upd_avail_set(False)
+		return True
+
+	info = {'pv': str(m.get('pv', '')), 'loader_rev': rloader, 'core_rev': rcore, 'cfg_rev': rcfg, 'at': now}
+	if _is_upd_skipped(info):
+		_upd_avail_set(False)
+		return True
+
+	all_ok = True
+	if need_core:
+		csha = str(m.get('core_sha', '') or '').lower()
+		csig = str(m.get('core_sig', '') or '')
+		craw = _http(base + '/plugin/core.py', timeout=15)
+		if _valid_core(craw, csha, csig):
+			try:
+				if os.path.isfile(_CORE_PATH):
+					with open(_CORE_PATH, 'rb') as sf:
+						_atomic_write(_BAK_PATH, sf.read())
+					old_csig = _read_sig(_CORE_SIG_PATH)
+					if old_csig:
+						_atomic_write(_BAK_SIG_PATH, (old_csig + '\n').encode('ascii'))
+				_atomic_write(_CORE_PATH, craw)
+				_atomic_write(_CORE_SIG_PATH, (csig.strip() + '\n').encode('ascii'))
+				_atomic_write(_META_PATH, json.dumps({'pv': str(m.get('pv', '')), 'rev': rcore, 'sha': csha}).encode('utf-8'))
+			except Exception:
+				all_ok = False
+		else:
+			all_ok = False
+
+	if need_cfg:
+		cfg_sha = str(m.get('cfg_sha', '') or '').lower()
+		cfg_sig = str(m.get('cfg_sig', '') or '')
+		cfg_raw = _http(base + '/plugin/Config.aio', timeout=12)
+		if _valid_cfg(cfg_raw, cfg_sha, cfg_sig, require_sig=True):
+			try:
+				if os.path.isfile(_CFG_PATH):
+					with open(_CFG_PATH, 'rb') as sf:
+						old_cfg = sf.read()
+					old_sig = _read_cfg_sig()
+					if _valid_cfg(old_cfg, sig=old_sig, require_sig=True):
+						_atomic_write(_CFG_BAK_PATH, old_cfg)
+						_atomic_write(_CFG_BAK_SIG_PATH, (old_sig + '\n').encode('ascii'))
+				_atomic_write(_CFG_PATH, cfg_raw)
+				_atomic_write(_CFG_SIG_PATH, (cfg_sig.strip() + '\n').encode('ascii'))
+			except Exception:
+				all_ok = False
+		else:
+			all_ok = False
+
+	if need_loader:
+		lsha = str(m.get('loader_sha', '') or '').lower()
+		lsig = str(m.get('loader_sig', '') or '')
+		self_path = os.path.abspath(__file__)
+		try:
+			with open(self_path, 'rb') as f:
+				cur_raw = f.read()
+			cur_sha = hashlib.sha256(cur_raw).hexdigest()
+		except Exception:
+			cur_raw = b''
+			cur_sha = ''
+		if lsha != cur_sha and cur_raw:
+			lraw = _http(base + '/plugin/aio.py', timeout=12)
+			if _valid_loader(lraw, lsha, lsig):
+				try:
+					os.makedirs(_PKG, exist_ok=True)
+					_atomic_write(_LOADER_BAK, cur_raw)
+					_atomic_write(self_path, lraw)
+					_loader_meta_write(rloader, lsha, now)
+				except Exception:
+					all_ok = False
+			else:
+				all_ok = False
+
+	if all_ok:
+		_upd_avail_set(False)
+		_upd_skip_clear()
+	return all_ok
+
+def _check_updates_on_caps():
+	try:
+		if multiprocessing.current_process().name != 'MainProcess':
+			return
+	except Exception:
+		pass
+	if '--capabilities' not in sys.argv:
+		return
+	self_path = os.path.abspath(__file__)
+	if not os.path.isfile(self_path):
+		return
+	if not _has_valid_install():
+		_bootstrap(force=True)
+		return
+	if _upd_disabled():
+		return
+	bases = _ordered_bases(_active_base[0])
+	if not bases:
+		return
+	now = time.time()
+	meta = _loader_meta_read()
+	try:
+		last_at = float(meta.get('at', 0) or 0)
+	except Exception:
+		last_at = 0
+	if now - last_at < _LOADER_TTL:
+		return
+	res_m = {}
+	def _fetch_m():
+		for b in bases:
+			raw = _http(b + '/plugin/manifest.json', timeout=2.5)
+			if not raw:
+				continue
+			try:
+				m = json.loads(raw.decode('utf-8'))
+			except Exception:
+				m = None
+			if _valid_manifest(m):
+				res_m['m'] = m
+				res_m['base'] = b
+				_active_base[0] = b
+				return
+	tm = threading.Thread(target=_fetch_m, daemon=True)
+	tm.start()
+	tm.join(4.0)
+	work_base = res_m.get('base') or bases[0]
+	_sync_aux_on_load(work_base, timeout=2.5)
+	m = res_m.get('m')
+	if not m:
+		return
+	_loader_meta_write(_local_loader_rev(), meta.get('sha', ''), now)
+	_apply_auto_updates(m, work_base, now)
 
 _lock = threading.Lock()
 _mod = [None]
 _err = ['']
 
 def _bootstrap(force=False):
-	base = _AIO_BASE.rstrip('/')
-	if not base:
+	bases = _ordered_bases(_active_base[0])
+	if not bases:
 		return False
 	try:
 		os.makedirs(_PKG, exist_ok=True)
@@ -527,18 +674,35 @@ def _bootstrap(force=False):
 		_err[0] = f'Cannot create __aio directory: {e}'
 		return False
 
-	raw_m = _http(base + '/plugin/manifest.json', timeout=8)
-	if not raw_m:
-		_err[0] = 'Cannot reach !AiO! update server — check internet connection'
-		return False
-	try:
-		m = json.loads(raw_m.decode('utf-8'))
-	except Exception:
-		m = None
-	if not _valid_manifest(m):
-		_err[0] = 'Invalid !AiO! manifest from server'
+	m = None
+	base = ''
+	got_any = False
+	last_net_err = ''
+	for cand in bases:
+		raw_m = _http(cand + '/plugin/manifest.json', timeout=8)
+		if not raw_m:
+			if _http_err[0]:
+				last_net_err = _http_err[0]
+			continue
+		got_any = True
+		try:
+			cand_m = json.loads(raw_m.decode('utf-8'))
+		except Exception:
+			cand_m = None
+		if _valid_manifest(cand_m):
+			m = cand_m
+			base = cand
+			_active_base[0] = base
+			break
+	if not m:
+		if got_any:
+			_err[0] = 'Invalid !AiO! manifest from server'
+		else:
+			err_d = f' ({last_net_err})' if last_net_err else ''
+			_err[0] = f'Cannot reach !AiO! update server — check internet connection{err_d}'
 		return False
 
+	dl_bases = _ordered_bases(base)
 	need_core = force or not os.path.isfile(_CORE_PATH) or not _verify_file_sig(_CORE_PATH, _CORE_SIG_PATH)
 	if need_core:
 		csha = str(m.get('core_sha', '') or '').lower()
@@ -547,8 +711,15 @@ def _bootstrap(force=False):
 			crev = int(m.get('core_rev', 0) or 0)
 		except Exception:
 			crev = 0
-		craw = _http(base + '/plugin/core.py', timeout=20)
-		if not _valid_core(craw, csha, csig):
+		craw = b''
+		for cand in dl_bases:
+			raw_c = _http(cand + '/plugin/core.py', timeout=20)
+			if _valid_core(raw_c, csha, csig):
+				craw = raw_c
+				base = cand
+				_active_base[0] = cand
+				break
+		if not craw:
 			_err[0] = 'Cannot download valid !AiO! core module'
 			return False
 		try:
@@ -568,10 +739,15 @@ def _bootstrap(force=False):
 		except Exception:
 			need_cfg = True
 	if need_cfg:
-		cfg_raw = _http(base + '/plugin/Config.aio', timeout=15)
 		cfg_sha = str(m.get('cfg_sha', '') or '').lower()
 		cfg_sig = str(m.get('cfg_sig', '') or '')
-		if _valid_cfg(cfg_raw, cfg_sha, cfg_sig, require_sig=True):
+		cfg_raw = b''
+		for cand in _ordered_bases(base):
+			raw_g = _http(cand + '/plugin/Config.aio', timeout=15)
+			if _valid_cfg(raw_g, cfg_sha, cfg_sig, require_sig=True):
+				cfg_raw = raw_g
+				break
+		if cfg_raw:
 			try:
 				if os.path.isfile(_CFG_PATH):
 					with open(_CFG_PATH, 'rb') as sf:
@@ -596,6 +772,8 @@ def _bootstrap(force=False):
 	_upd_skip_clear()
 	return True
 
+_check_updates_on_caps()
+
 def _exec_file(path):
 	abspath = os.path.abspath(path)
 	with open(abspath, 'rb') as f:
@@ -604,7 +782,8 @@ def _exec_file(path):
 	m.__file__ = abspath
 	m.__package__ = '__aio'
 	m._AIO_DIR = _DIR
-	m._UAIO_PKG_URL = _AIO_BASE
+	bases = _ordered_bases(_active_base[0])
+	m._UAIO_PKG_URL = bases[0] if bases else _AIO_BASE
 	exec(compile(raw.decode('utf-8'), abspath, 'exec'), m.__dict__)
 	if not hasattr(m, 'aio'):
 		raise ImportError('no aio class')
@@ -672,13 +851,14 @@ _CYR_MAP = str.maketrans('йцукенгшщзхъфывапролджэячсм
 
 def _norm_cmd_cyr(q):
 	def _sub(m):
-		tok = m.group(1)
+		p0 = m.group(1)[0]
+		tok = m.group(2)
 		tr = tok.translate(_CYR_MAP)
 		low = tr.lower()
-		if low in ('inst', 'skip', 'upd', 'h', 'i', 'd', 's', 'k') or re.fullmatch(r'(?:[oe]-?\d+|[tn]=-?\d+|k=[0-9a-z -]{1,30}|upd=(?:on|off))', low):
-			return m.group(0)[0] + tr
+		if low in ('skip', 'upd', 'h', 'i', 'd', 's', 'k', 'c') or re.fullmatch(r'(?:[oe]-?\d+|[tn]=-?\d+|k=[0-9a-z -]{1,30}|upd=(?:on|off))', low):
+			return ('/' if p0 == '.' else p0) + tr
 		return m.group(0)
-	s = re.sub(r'(?:^|(?<=\s))[/\\]\s*([А-Яа-яЁё]+(?:=[0-9A-Za-zА-Яа-яЁё -]+|-?\d+)?)', _sub, q)
+	s = re.sub(r'(?:^|(?<=\s))([/\\]\s*|\.)([А-Яа-яЁё]+(?:=[0-9A-Za-zА-Яа-яЁё -]+|-?\d+)?)', _sub, q)
 	s = re.sub(r'(?i)([/\\]\s*upd\s+)(щт|щаа)(?=\s|$)', lambda m: m.group(1) + m.group(2).translate(_CYR_MAP), s)
 	return s
 
@@ -700,53 +880,23 @@ class aio(object):
 
 	def search(self, what, cat='all'):
 		q_dec = _norm_cmd_cyr(re.sub(r'\s+', ' ', urllib.parse.unquote(str(what or ''))).strip())
-		is_inst = bool(re.search(r'(?:^|\s)[/\\]\s*inst(?:\s|$)', q_dec, re.I))
 		is_skip = bool(re.search(r'(?:^|\s)[/\\]\s*skip(?:\s|$)', q_dec, re.I))
 
 		if self._impl is None or not _has_valid_install():
-			if is_inst:
-				if _bootstrap(force=True):
-					_mod[0] = None
-					m = _load_core()
-					if m is not None and _has_valid_install():
-						self._impl = m.aio()
-						self.usites = getattr(self._impl, 'usites', [])
-						if hasattr(self._impl, 'dht'):
-							self.dht = self._impl.dht
-						_ready_line = f'! 2) Ready: {len(self.usites)} trackers.'
-						_ready_line = f'! 2) Ready: {len(self.usites)} trackers + DHT search.'
-						_emit_lines([
-							'! 1) !AiO! installed successfully.',
-							_ready_line,
-							'! 3) Enter a query in search box to search.',
-							'! 4) Enter /h in search box for all commands.',
-						], engine_url='! Setup')
-						return
+			if _bootstrap(force=True):
+				_mod[0] = None
+				m = _load_core()
+				if m is not None and _has_valid_install():
+					self._impl = m.aio()
+					self.usites = getattr(self._impl, 'usites', [])
+					if hasattr(self._impl, 'dht'):
+						self.dht = self._impl.dht
+			if self._impl is None or not _has_valid_install():
 				_emit_lines([
 					f'! 1) Install failed: {_err[0] or "network or signature error"}.',
-					'! 2) Check connection and run \\inst again.',
+					'! 2) Check your internet connection and try searching again.',
 				], engine_url='! Error')
 				return
-			_help_cmd_line = '! 4) Commands: /h help, /oNN site.'
-			_help_cmd_line = '! 4) Commands: /h help, /oNN site, /S paid DHT.'
-			_emit_lines([
-				'! 1) SETUP INCOMPLETE: TYPE \\inst IN THE SEARCH BOX TO FINISH INSTALLATION!',
-				'! 2) Welcome to !AiO! search plugin for qBittorrent.',
-				'! 3) Searches public torrent trackers & DHT with dedup.',
-				_help_cmd_line,
-				'! 5) Core & tracker list are not installed yet.',
-				'! 6) Nothing downloads without your consent.',
-				'! 7) ACTION REQUIRED TO COMPLETE SETUP: TYPE \\inst IN THE SEARCH BOX TO FINISH INSTALLATION!',
-			], engine_url='! Setup')
-			return
-
-		if is_inst:
-			_emit_lines([
-				'! 1) !AiO! is already installed.',
-				'! 2) Type /upd in search box to check updates.',
-				'! 3) Type /h in search box for all commands.',
-			], engine_url='! Setup')
-			return
 
 		if is_skip:
 			avail = _upd_avail_active()
