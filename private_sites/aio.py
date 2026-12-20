@@ -1,4 +1,4 @@
-#VERSION: 1.5.0
+#VERSION: 1.6.0
 #NAME: !AiO!
 #DESCRIPTION: DHT + descriptive sites, deduplicated
 #AUTHOR: Alexey Efimov
@@ -115,6 +115,9 @@ def _http(url, post=None, timeout=10):
 		if not _allowed_base_url(url):
 			return b''
 		ctx = ssl.create_default_context()
+		_sf = getattr(ssl, 'VERIFY_X509_STRICT', 0)
+		if _sf:
+			ctx.verify_flags &= ~_sf
 		headers = {'User-Agent': _UA, 'Accept': '*/*'}
 		data = None
 		if post is not None:
